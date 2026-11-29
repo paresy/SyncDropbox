@@ -38,8 +38,10 @@ Registrieren      | Stellt die Verknüpfung zum Dropbox Konto her
 Sync erzwingen    | Startet eine neue Synchronization
 ReSync Intervall  | Zeit bis zur Erneuten synchronisierung (Minimum sind 60 Minuten)
 Zeitlimit         | Maximale Dauer der initialen Synchronization (Modifikation nur erforderlich bei sehr vielen Dateien)
-Pfad-Filter       | Semikolon getrennte Liste von Dateien/Pfaden die ignoriert werden sollen bei der Synchronization
+Pfad-Filter       | Semikolon getrennte Liste von Dateien/Pfaden die ignoriert werden sollen bei der Synchronization (relativ zum Symcon-Verzeichnis, z. B. `logs/;backup/`, Groß- und Kleinschreibung egal)
 Größenlimit       | Maximale Größe einer Datei (Größere Dateien werden ignoriert)
+
+Bei sehr vielen Dateien hält die Synchronisation an, bevor der Zwischenstand die Speichergrenze der Instanz erreicht. Die Konfigurationsseite nennt dann die Größe. Abhilfe ist, den Bestand über den Pfad-Filter zu verkleinern.
 
 ### 5. Statusvariablen und Profile
 
