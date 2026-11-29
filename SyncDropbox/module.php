@@ -6,14 +6,14 @@ declare(strict_types=1);
 
     class SyncDropbox extends IPSModule
     {
-//        private const MAX_BUFFER_SIZE = 256 * 1024;
-        // Nicht anheben! Symcon schneidet Instanz-Buffer beim Speichern hart auf 512 KB ab
-        // („Truncating buffer 'FileCache' to newest 512kB", Kernel 9.1) — ein größerer Wert
-        // führt zu einem abgeschnittenen gzip-Strom und beim nächsten Upload() zum Crash in
-        // gzdecode() (verifiziert 17.08.2026). Diese Konstante muss das Speichern also VOR
-        // der Truncation abfangen; wächst der FileCache darüber (~19.000 Dateien im
-        // Dropbox-Bestand), hilft nur, den Bestand über den PathFilter zu verkleinern.
-        private const MAX_BUFFER_SIZE = 512 * 1024;
+        // Grenzen der Instanz-Buffer (gemessen 29.11.2026, Symcon 9.1): Ab 256 kB warnt der Kernel bei
+        // jedem SetBuffer, über 512 kB behält er nur die letzten 512 kB, und liegen alle Buffer einer
+        // Instanz zusammen über 1024 kB, löscht er sie alle. FileCache und FileQueue liegen deshalb in
+        // Teilen unter 256 kB (<Name>, <Name>#1, …, Anzahl in <Name>Parts) und dürfen zusammen
+        // MAX_STATE_SIZE nicht erreichen. Der Abstand zu 1024 kB bleibt für die übrigen Buffer und für
+        // das Umschreiben Teil für Teil.
+        private const BUFFER_PART_SIZE = 250 * 1000;
+        private const MAX_STATE_SIZE = 768 * 1024;
 
         //This one needs to be available on our OAuth client backend.
         //Please contact us to register for an identifier: https://www.symcon.de/kontakt/#OAuth
@@ -46,7 +46,7 @@ declare(strict_types=1);
 
             $this->RegisterPropertyInteger('UploadLimit', 5); //In Minutes
 
-            $this->RegisterVariableInteger('LastFinishedBackup', $this->Translate('Last finished backup'), 'UnixTimestamp', 0);
+            $this->RegisterVariableInteger('LastFinishedBackup', $this->Translate('Last finished backup'), '~UnixTimestamp', 0);
 
             if (!IPS_VariableProfileExists('Megabytes.Dropbox')) {
                 IPS_CreateVariableProfile('Megabytes.Dropbox', VARIABLETYPE_FLOAT);
@@ -81,8 +81,8 @@ declare(strict_types=1);
                 $this->SetTimerInterval('Sync', 0);
                 $this->SetTimerInterval('ReSync', 0);
                 $this->SetTimerInterval('Upload', 0);
-                $this->SetBuffer('FileQueue', '');
-                $this->SetBuffer('FileCache', '');
+                $this->WriteChunkedBuffer('FileQueue', '');
+                $this->WriteChunkedBuffer('FileCache', '');
             } else {
                 //Start first Sync after 10 seconds while in KR_READY, otherwise wait 5 minutes
                 if (IPS_GetKernelRunlevel() == KR_READY && $this->GetStatus() == IS_ACTIVE) {
@@ -267,17 +267,9 @@ declare(strict_types=1);
 
         private function buildBufferLimitMessage(int $fileCacheSize, int $fileQueueSize): string
         {
-            $offenders = [];
-            if ($fileCacheSize >= self::MAX_BUFFER_SIZE) {
-                $offenders[] = 'FileCache';
-            }
-            if ($fileQueueSize >= self::MAX_BUFFER_SIZE) {
-                $offenders[] = 'FileQueue';
-            }
-
             return sprintf(
                 $this->Translate('Buffer limit reached (%s): %s; %s'),
-                implode(', ', $offenders),
+                $this->formatBufferSizeDetails('FileCache + FileQueue', $fileCacheSize + $fileQueueSize),
                 $this->formatBufferSizeDetails('FileCache', $fileCacheSize),
                 $this->formatBufferSizeDetails('FileQueue', $fileQueueSize)
             );
@@ -293,7 +285,7 @@ declare(strict_types=1);
             $fileQueueSize = strlen($compressedFileQueue);
             $this->SendDebug($context, sprintf('Queue = Add: %d, Update: %d, Remove: %d (FileQueue: %s)', count($fileQueue['add']), count($fileQueue['update']), count($fileQueue['delete']), $this->formatBytes($fileQueueSize)), 0);
 
-            if (($fileCacheSize >= self::MAX_BUFFER_SIZE) || ($fileQueueSize >= self::MAX_BUFFER_SIZE)) {
+            if ($fileCacheSize + $fileQueueSize >= self::MAX_STATE_SIZE) {
                 $message = $this->buildBufferLimitMessage($fileCacheSize, $fileQueueSize);
                 $this->SendDebug($context, $message, 0);
                 $this->SetBuffer('LimitError', $message);
@@ -308,9 +300,58 @@ declare(strict_types=1);
 
             $this->SetBuffer('LimitError', '');
             $this->UpdateFormField('BufferLimitInfo', 'visible', false);
-            $this->SetBuffer('FileCache', $compressedFileCache);
-            $this->SetBuffer('FileQueue', $compressedFileQueue);
+            $this->WriteChunkedBuffer('FileCache', $compressedFileCache);
+            $this->WriteChunkedBuffer('FileQueue', $compressedFileQueue);
             return true;
+        }
+
+        /** @return array{fileCache: array, fileQueue: array}|null null if the state is missing or damaged */
+        private function LoadSyncState(): ?array
+        {
+            $fileQueue = $this->LoadChunkedJson('FileQueue');
+            if (!isset($fileQueue['add'], $fileQueue['update'], $fileQueue['delete'])) {
+                return null;
+            }
+            $fileCache = $this->LoadChunkedJson('FileCache');
+            if ($fileCache === null) {
+                return null;
+            }
+            return ['fileCache' => $fileCache, 'fileQueue' => $fileQueue];
+        }
+
+        private function LoadChunkedJson(string $name): ?array
+        {
+            $data = $this->GetBuffer($name);
+            $count = intval($this->GetBuffer($name . 'Parts'));
+            for ($i = 1; $i < $count; $i++) {
+                $data .= $this->GetBuffer($name . '#' . $i);
+            }
+            // gzip checks length and CRC, so a mix of old and new parts is detected here
+            $json = ($data === '') ? false : @gzdecode($data);
+            $value = is_string($json) ? json_decode($json, true) : null;
+            return is_array($value) ? $value : null;
+        }
+
+        private function WriteChunkedBuffer(string $name, string $data): void
+        {
+            $parts = ($data === '') ? [''] : str_split($data, self::BUFFER_PART_SIZE);
+            $oldCount = intval($this->GetBuffer($name . 'Parts'));
+            for ($i = count($parts); $i < $oldCount; $i++) {
+                $this->SetBuffer($name . '#' . $i, '');
+            }
+            for ($i = count($parts) - 1; $i > 0; $i--) {
+                $this->SetBuffer($name . '#' . $i, $parts[$i]);
+            }
+            $this->SetBuffer($name, $parts[0]);
+            $this->SetBuffer($name . 'Parts', strval(count($parts)));
+        }
+
+        private function RestartWithFullSync(string $context): void
+        {
+            // After a kernel restart, or after the kernel cleared all buffers of this instance
+            $this->SendDebug($context, 'No saved state. Full sync will start in 10 seconds...', 0);
+            $this->SetTimerInterval('Upload', 0);
+            $this->SetTimerInterval('Sync', 10 * 1000);
         }
 
         //Source: https://github.com/dropbox/dropbox-api-content-hasher/pull/2
@@ -423,8 +464,8 @@ declare(strict_types=1);
                         $data->actions[7]->caption = $this->GetBuffer('LimitError');
                     }
 
-                    if ($this->GetBuffer('FileQueue') != '') {
-                        $fileQueue = json_decode(gzdecode($this->GetBuffer('FileQueue')), true);
+                    $fileQueue = $this->LoadChunkedJson('FileQueue');
+                    if (isset($fileQueue['add'], $fileQueue['update'], $fileQueue['delete'])) {
                         if (count($fileQueue['add']) > 0 || count($fileQueue['update']) > 0 || count($fileQueue['delete']) > 0) {
                             $data->actions[8]->visible = true;
                         } else {
@@ -468,6 +509,11 @@ declare(strict_types=1);
             if ($this->ReadPropertyString('PathFilter') != '') {
                 $filters = explode(';', $this->ReadPropertyString('PathFilter'));
                 foreach ($filters as $filter) {
+                    $filter = $this->StrToLower(trim($filter));
+                    //An empty entry (e.g. a trailing semicolon) would match every file
+                    if ($filter === '') {
+                        continue;
+                    }
                     if (substr($file, 0, strlen($filter)) == $filter) {
                         return true;
                     }
@@ -708,8 +754,13 @@ declare(strict_types=1);
                 set_time_limit($this->ReadPropertyInteger('TimeLimit'));
             }
 
-            //Load the current FileQueue
-            $fileQueue = json_decode(gzdecode($this->GetBuffer('FileQueue')), true);
+            //Load the current FileQueue and FileCache
+            $state = $this->LoadSyncState();
+            if ($state === null) {
+                $this->RestartWithFullSync('ReSync');
+                return;
+            }
+            $fileQueue = $state['fileQueue'];
 
             //If there are any pending changes we will skip the resync
             if (count($fileQueue['add']) > 0 || count($fileQueue['update']) > 0 || count($fileQueue['delete']) > 0) {
@@ -731,8 +782,7 @@ declare(strict_types=1);
             $this->UpdateFormField('UploadProgress', 'caption', $this->Translate('ReSync in progress...'));
             $this->UpdateFormField('ForceSync', 'visible', false);
 
-            //Load the current FileCache
-            $fileCache = json_decode(gzdecode($this->GetBuffer('FileCache')), true);
+            $fileCache = $state['fileCache'];
 
             //Build the add/update/delete queue. Will also update the fileCache!
             $fileQueue = $this->CalculateFileQueue($fileCache);
@@ -769,15 +819,18 @@ declare(strict_types=1);
                 set_time_limit($this->ReadPropertyInteger('TimeLimit'));
             }
 
+            //Load the current FileCache and FileQueue
+            $state = $this->LoadSyncState();
+            if ($state === null) {
+                $this->RestartWithFullSync('Upload');
+                return;
+            }
+            $fileCache = $state['fileCache'];
+            $fileQueue = $state['fileQueue'];
+
             $dropbox = new Dropbox\Dropbox($this->FetchAccessToken(), $this->ReadPropertyInteger('UploadLimit') * 60);
 
             $baseDir = IPS_GetKernelDir();
-
-            //Load the current FileCache
-            $fileCache = json_decode(gzdecode($this->GetBuffer('FileCache')), true);
-
-            //Load the current FileQueue
-            $fileQueue = json_decode(gzdecode($this->GetBuffer('FileQueue')), true);
 
             //Upload new files first
             if (count($fileQueue['add']) > 0) {
